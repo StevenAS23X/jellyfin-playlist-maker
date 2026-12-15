@@ -212,6 +212,20 @@ public class LidarrService : ILidarrService
             throw new InvalidOperationException(
                 $"Lidarr rejected the request for \"{artistName}\" ({(int)response.StatusCode}): {errorBody}");
         }
+
+        // Same root cause as RequestAlbum below: Lidarr's add-artist handler doesn't reliably run
+        // the metadata refresh a brand-new artist needs before "search on add" (MonitorNewItems /
+        // AddOptions.SearchForMissingAlbums above) actually fires, so a freshly-added artist often
+        // just sits there monitored-but-never-searched instead of Lidarr grabbing anything. Those
+        // flags stay set for correct future/general monitoring, but the actual immediate search is
+        // triggered directly here too, the same way RequestAlbum already does for a single album.
+        var created = await response.Content.ReadFromJsonAsync<LidarrArtistAddResult>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+        if (created is not null && created.Id > 0)
+        {
+            await TriggerSearchCommand(config, "ArtistSearch", cancellationToken, artistId: created.Id)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc />
@@ -285,7 +299,7 @@ public class LidarrService : ILidarrService
             .ConfigureAwait(false);
         if (created is not null && created.Id > 0)
         {
-            await TriggerSearchCommand(config, "AlbumSearch", albumIds: new List<int> { created.Id }, cancellationToken)
+            await TriggerSearchCommand(config, "AlbumSearch", cancellationToken, albumIds: new List<int> { created.Id })
                 .ConfigureAwait(false);
         }
     }
@@ -296,15 +310,18 @@ public class LidarrService : ILidarrService
     private async Task TriggerSearchCommand(
         PluginConfiguration config,
         string name,
-        List<int>? albumIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<int>? albumIds = null,
+        int? artistId = null)
     {
         try
         {
             var client = _httpClientFactory.CreateClient();
             using var request = new HttpRequestMessage(HttpMethod.Post, BuildUri(config.LidarrBaseUrl, "/api/v1/command"))
             {
-                Content = JsonContent.Create(new LidarrCommandRequest { Name = name, AlbumIds = albumIds }, options: JsonOptions)
+                Content = JsonContent.Create(
+                    new LidarrCommandRequest { Name = name, AlbumIds = albumIds, ArtistId = artistId },
+                    options: JsonOptions)
             };
             request.Headers.Add(ApiKeyHeader, config.LidarrApiKey);
 
@@ -491,10 +508,17 @@ public class LidarrService : ILidarrService
         public int Id { get; set; }
     }
 
+    private sealed class LidarrArtistAddResult
+    {
+        public int Id { get; set; }
+    }
+
     private sealed class LidarrCommandRequest
     {
         public string Name { get; set; } = string.Empty;
 
         public List<int>? AlbumIds { get; set; }
+
+        public int? ArtistId { get; set; }
     }
 }
